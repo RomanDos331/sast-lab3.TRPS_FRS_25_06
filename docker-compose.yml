@@ -1,3 +1,4 @@
+
 services:
   db:
     image: postgres:16-alpine
@@ -12,6 +13,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
   api:
     build: .
     environment:
@@ -21,5 +23,15 @@ services:
     depends_on:
       db:
         condition: service_healthy
+
+  integration-tests:
+    build: .
+    user: root
+    command: python -m pytest -v tests/test_integration.py
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
+
 volumes:
   postgres_data:
