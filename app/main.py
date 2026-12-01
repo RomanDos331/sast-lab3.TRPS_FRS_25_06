@@ -1,6 +1,11 @@
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi.responses import Response
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
+
 from .database import Base, engine, get_db
 from . import models, schemas
 from .services import CodeFetcher, AnalyzerCore, QualityGateService, ReportGenerator
@@ -15,6 +20,47 @@ app = FastAPI(title="SAST Analyzer API",
               version="1.0.0", lifespan=lifespan)
 
 code_fetcher, analyzer = CodeFetcher(), AnalyzerCore()
+# Метрики Prometheus
+REQUEST_COUNT = Counter(
+    "http_requests_total",
+    "Общее количество HTTP-запросов",
+    ["method", "endpoint", "status"]
+)
+
+REQUEST_LATENCY = Histogram(
+    "http_request_duration_seconds",
+    "Время обработки HTTP-запросов",
+    ["method", "endpoint"]
+)
+
+
+@app.middleware("http")
+async def collect_request_metrics(request, call_next):
+    import time
+
+    start_time = time.perf_counter()
+
+    response = await call_next(request)
+
+    duration = time.perf_counter() - start_time
+
+    # Используем шаблон маршрута, чтобы избежать множества уникальных меток
+    route = request.scope.get("route")
+    endpoint = route.path if route else request.url.path
+
+    REQUEST_COUNT.labels(
+        method=request.method,
+        endpoint=endpoint,
+        status=str(response.status_code)
+    ).inc()
+
+    REQUEST_LATENCY.labels(
+        method=request.method,
+        endpoint=endpoint
+    ).observe(duration)
+
+    return response
+
 quality_gate, report_generator = QualityGateService(), ReportGenerator()
 
 def get_project_or_404(db: Session, project_id: int):
@@ -31,7 +77,35 @@ def get_scan_or_404(db: Session, scan_id: int):
 
 @app.get("/", tags=["system"])
 def root():
-    return {"service": "SAST Analyzer API", "docs": "/docs", "version": app.version}
+    return {
+        "message": "SAST Analyzer API",
+        "status": "running"
+    }
+
+@app.get("/health", tags=["system"])
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {
+            "status": "healthy",
+            "database": "connected"
+        }
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unhealthy",
+                "database": "disconnected"
+            }
+        )
+
+
+@app.get("/metrics", tags=["monitoring"])
+def metrics():
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST
+    )
 
 @app.post("/projects", response_model=schemas.ProjectRead, status_code=201, tags=["projects"])
 def create_project(payload: schemas.ProjectCreate, db: Session = Depends(get_db)):
